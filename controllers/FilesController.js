@@ -1,229 +1,140 @@
-import Queue from 'bull';
+import { promises as fs } from 'fs';
+import { join } from 'path';
 import { ObjectId } from 'mongodb';
 import { v4 as uuidv4 } from 'uuid';
-import { mkdir, writeFile, readFileSync } from 'fs';
 import mime from 'mime-types';
 import dbClient from '../utils/db';
-import { getIdAndKey, isValidUser } from '../utils/users';
+import { fileQueue } from '../utils/queues';
+import { getCurrentUser, getIdAndKey, isValidId } from '../utils/users';
+
+const FILE_TYPES = ['folder', 'file', 'image'];
+const THUMBNAIL_SIZES = ['100', '250', '500'];
+const PAGE_SIZE = 20;
+
+const isRoot = (parentId) => !parentId || parentId === '0';
+
+const formatFile = (file) => ({
+  id: file._id,
+  userId: file.userId,
+  name: file.name,
+  type: file.type,
+  isPublic: file.isPublic,
+  parentId: file.parentId,
+});
+
+const findOwnFile = async (id, user) => {
+  if (!isValidId(id)) return null;
+  return dbClient.files.findOne({ _id: ObjectId(id), userId: user._id });
+};
+
+const setPublic = async (request, response, isPublic) => {
+  const user = await getCurrentUser(request);
+  if (!user) return response.status(401).send({ error: 'Unauthorized' });
+
+  const file = await findOwnFile(request.params.id, user);
+  if (!file) return response.status(404).send({ error: 'Not found' });
+
+  await dbClient.files.updateOne({ _id: file._id }, { $set: { isPublic } });
+  return response.status(200).send(formatFile({ ...file, isPublic }));
+};
 
 class FilesController {
-  static async postUpload (request, response) {
-    const fileQ = new Queue('fileQ');
-    const dir = process.env.FOLDER_PATH || '/tmp/files_manager';
-
-    const { userId } = await getIdAndKey(request);
-    if (!isValidUser(userId)) return response.status(401).send({ error: 'Unauthorized' });
-
-    const user = await dbClient.users.findOne({ _id: ObjectId(userId) });
+  static async postUpload(request, response) {
+    const user = await getCurrentUser(request);
     if (!user) return response.status(401).send({ error: 'Unauthorized' });
 
-    const fileName = request.body.name;
-    if (!fileName) return response.status(400).send({ error: 'Missing name' });
+    const {
+      name, type, data, parentId, isPublic,
+    } = request.body;
+    if (!name || typeof name !== 'string') return response.status(400).send({ error: 'Missing name' });
+    if (!FILE_TYPES.includes(type)) return response.status(400).send({ error: 'Missing type' });
+    if (type !== 'folder' && (!data || typeof data !== 'string')) return response.status(400).send({ error: 'Missing data' });
 
-    const fileType = request.body.type;
-    if (!fileType || !['folder', 'file', 'image'].includes(fileType)) return response.status(400).send({ error: 'Missing type' });
-
-    const fileData = request.body.data;
-    if (!fileData && fileType !== 'folder') return response.status(400).send({ error: 'Missing data' });
-
-    const publicFile = request.body.isPublic || false;
-    let parentId = request.body.parentId || 0;
-    parentId = parentId === '0' ? 0 : parentId;
-    if (parentId !== 0) {
-      const parentFile = await dbClient.files.findOne({ _id: ObjectId(parentId) });
-      if (!parentFile) return response.status(400).send({ error: 'Parent not found' });
-      if (parentFile.type !== 'folder') return response.status(400).send({ error: 'Parent is not a folder' });
+    let parent = 0;
+    if (!isRoot(parentId)) {
+      const folder = await findOwnFile(parentId, user);
+      if (!folder) return response.status(400).send({ error: 'Parent not found' });
+      if (folder.type !== 'folder') return response.status(400).send({ error: 'Parent is not a folder' });
+      parent = folder._id;
     }
 
-    const fileInsertData = {
+    const file = {
       userId: user._id,
-      name: fileName,
-      type: fileType,
-      isPublic: publicFile,
-      parentId
+      name,
+      type,
+      isPublic: isPublic === true,
+      parentId: parent,
     };
 
-    if (fileType === 'folder') {
-      await dbClient.files.insertOne(fileInsertData);
-      return response.status(201).send({
-        id: fileInsertData._id,
-        userId: fileInsertData.userId,
-        name: fileInsertData.name,
-        type: fileInsertData.type,
-        isPublic: fileInsertData.isPublic,
-        parentId: fileInsertData.parentId
-      });
+    if (type !== 'folder') {
+      const folderPath = process.env.FOLDER_PATH || '/tmp/files_manager';
+      file.localPath = join(folderPath, uuidv4());
+      await fs.mkdir(folderPath, { recursive: true });
+      await fs.writeFile(file.localPath, Buffer.from(data, 'base64'));
     }
 
-    const fileUid = uuidv4();
-
-    const decData = Buffer.from(fileData, 'base64');
-    const filePath = `${dir}/${fileUid}`;
-
-    mkdir(dir, { recursive: true }, (error) => {
-      if (error) return response.status(400).send({ error: error.message });
-      return true;
-    });
-
-    writeFile(filePath, decData, (error) => {
-      if (error) return response.status(400).send({ error: error.message });
-      return true;
-    });
-
-    fileInsertData.localPath = filePath;
-    await dbClient.files.insertOne(fileInsertData);
-
-    fileQ.add({
-      userId: fileInsertData.userId,
-      fileId: fileInsertData._id
-    });
-
-    return response.status(201).send({
-      id: fileInsertData._id,
-      userId: fileInsertData.userId,
-      name: fileInsertData.name,
-      type: fileInsertData.type,
-      isPublic: fileInsertData.isPublic,
-      parentId: fileInsertData.parentId
-    });
-  }
-
-  static async getShow (request, response) {
-    const { userId } = await getIdAndKey(request);
-    if (!isValidUser(userId)) return response.status(401).send({ error: 'Unauthorized' });
-
-    const user = await dbClient.users.findOne({ _id: ObjectId(userId) });
-    if (!user) return response.status(401).send({ error: 'Unauthorized' });
-
-    const fileId = request.params.id || '';
-    const file = await dbClient.files.findOne({ _id: ObjectId(fileId), userId: user._id });
-    if (!file) return response.status(404).send({ error: 'Not found' });
-
-    return response.status(200).send({
-      id: file._id,
-      userId: file.userId,
-      name: file.name,
-      type: file.type,
-      isPublic: file.isPublic,
-      parentId: file.parentId
-    });
-  }
-
-  static async getIndex (request, response) {
-    const { userId } = await getIdAndKey(request);
-    if (!isValidUser(userId)) return response.status(401).send({ error: 'Unauthorized' });
-
-    const user = await dbClient.users.findOne({ _id: ObjectId(userId) });
-    if (!user) return response.status(401).send({ error: 'Unauthorized' });
-
-    let parentId = request.query.parentId || 0;
-    if (parentId === '0') parentId = 0;
-    if (parentId !== 0) {
-      if (!isValidUser(parentId)) return response.status(401).send({ error: 'Unauthorized' });
-
-      parentId = ObjectId(parentId);
-
-      const folder = await dbClient.files.findOne({ _id: ObjectId(parentId) });
-      if (!folder || folder.type !== 'folder') return response.status(200).send([]);
+    const { insertedId } = await dbClient.files.insertOne(file);
+    if (type === 'image') {
+      await fileQueue.add({ userId: user._id.toString(), fileId: insertedId.toString() });
     }
-
-    const page = request.query.page || 0;
-
-    const agg = { $and: [{ parentId }] };
-    let aggData = [{ $match: agg }, { $skip: page * 20 }, { $limit: 20 }];
-    if (parentId === 0) aggData = [{ $skip: page * 20 }, { $limit: 20 }];
-
-    const pageFiles = await dbClient.files.aggregate(aggData);
-    const files = [];
-
-    await pageFiles.forEach((file) => {
-      const fileObj = {
-        id: file._id,
-        userId: file.userId,
-        name: file.name,
-        type: file.type,
-        isPublic: file.isPublic,
-        parentId: file.parentId
-      };
-      files.push(fileObj);
-    });
-
-    return response.status(200).send(files);
+    return response.status(201).send(formatFile({ ...file, _id: insertedId }));
   }
 
-  static async putPublish (request, response) {
-    const { userId } = await getIdAndKey(request);
-    if (!isValidUser(userId)) return response.status(401).send({ error: 'Unauthorized' });
-
-    const user = await dbClient.users.findOne({ _id: ObjectId(userId) });
+  static async getShow(request, response) {
+    const user = await getCurrentUser(request);
     if (!user) return response.status(401).send({ error: 'Unauthorized' });
 
-    const fileId = request.params.id || '';
-
-    let file = await dbClient.files.findOne({ _id: ObjectId(fileId), userId: user._id });
+    const file = await findOwnFile(request.params.id, user);
     if (!file) return response.status(404).send({ error: 'Not found' });
-
-    await dbClient.files.updateOne({ _id: ObjectId(fileId) }, { $set: { isPublic: true } });
-    file = await dbClient.files.findOne({ _id: ObjectId(fileId), userId: user._id });
-
-    return response.status(200).send({
-      id: file._id,
-      userId: file.userId,
-      name: file.name,
-      type: file.type,
-      isPublic: file.isPublic,
-      parentId: file.parentId
-    });
+    return response.status(200).send(formatFile(file));
   }
 
-  static async putUnpublish (request, response) {
-    const { userId } = await getIdAndKey(request);
-    if (!isValidUser(userId)) return response.status(401).send({ error: 'Unauthorized' });
-
-    const user = await dbClient.users.findOne({ _id: ObjectId(userId) });
+  static async getIndex(request, response) {
+    const user = await getCurrentUser(request);
     if (!user) return response.status(401).send({ error: 'Unauthorized' });
 
-    const fileId = request.params.id || '';
+    const { parentId } = request.query;
+    if (!isRoot(parentId) && !isValidId(parentId)) return response.status(200).send([]);
 
-    let file = await dbClient.files.findOne({ _id: ObjectId(fileId), userId: user._id });
-    if (!file) return response.status(404).send({ error: 'Not found' });
-
-    await dbClient.files.updateOne({ _id: ObjectId(fileId) }, { $set: { isPublic: false } });
-    file = await dbClient.files.findOne({ _id: ObjectId(fileId), userId: user._id });
-
-    return response.status(200).send({
-      id: file._id,
-      userId: file.userId,
-      name: file.name,
-      type: file.type,
-      isPublic: file.isPublic,
-      parentId: file.parentId
-    });
+    const page = Math.max(0, parseInt(request.query.page, 10) || 0);
+    const files = await dbClient.files.aggregate([
+      { $match: { userId: user._id, parentId: isRoot(parentId) ? 0 : ObjectId(parentId) } },
+      { $sort: { _id: 1 } },
+      { $skip: page * PAGE_SIZE },
+      { $limit: PAGE_SIZE },
+    ]).toArray();
+    return response.status(200).send(files.map(formatFile));
   }
 
-  static async getFile (request, response) {
-    const fileId = request.params.id || '';
-    const size = request.query.size || 0;
+  static async putPublish(request, response) {
+    return setPublic(request, response, true);
+  }
 
-    const file = await dbClient.files.findOne({ _id: ObjectId(fileId) });
+  static async putUnpublish(request, response) {
+    return setPublic(request, response, false);
+  }
+
+  static async getFile(request, response) {
+    const { id } = request.params;
+    const file = isValidId(id) ? await dbClient.files.findOne({ _id: ObjectId(id) }) : null;
     if (!file) return response.status(404).send({ error: 'Not found' });
 
-    const { isPublic, userId, type } = file;
+    if (!file.isPublic) {
+      const { userId } = await getIdAndKey(request);
+      if (userId !== file.userId.toString()) return response.status(404).send({ error: 'Not found' });
+    }
+    if (file.type === 'folder') return response.status(400).send({ error: 'A folder doesn\'t have content' });
 
-    const { userId: user } = await getIdAndKey(request);
-
-    if ((!isPublic && !user) || (user && userId.toString() !== user && !isPublic)) return response.status(404).send({ error: 'Not found' });
-    if (type === 'folder') return response.status(400).send({ error: 'A folder doesn\'t have content' });
-
-    const path = size === 0 ? file.localPath : `${file.localPath}_${size}`;
+    const { size } = request.query;
+    if (size !== undefined && !THUMBNAIL_SIZES.includes(size)) return response.status(400).send({ error: 'Invalid size' });
 
     try {
-      const fileData = readFileSync(path);
-      const mimeType = mime.contentType(file.name);
-      response.setHeader('Content-Type', mimeType);
-      return response.status(200).send(fileData);
-    } catch (err) {
-      return response.status(404).send({ error: 'Not found' });
+      const content = await fs.readFile(size ? `${file.localPath}_${size}` : file.localPath);
+      response.setHeader('Content-Type', mime.contentType(file.name) || 'application/octet-stream');
+      return response.status(200).send(content);
+    } catch (error) {
+      if (error.code === 'ENOENT') return response.status(404).send({ error: 'Not found' });
+      throw error;
     }
   }
 }

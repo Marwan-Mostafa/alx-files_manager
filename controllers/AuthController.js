@@ -1,57 +1,42 @@
-import sha1 from 'sha1';
 import { v4 as uuidv4 } from 'uuid';
 import redisClient from '../utils/redis';
 import dbClient from '../utils/db';
+import { verifyPassword } from '../utils/password';
+import { getIdAndKey } from '../utils/users';
+
+const TOKEN_DURATION = 60 * 60 * 24;
+
+const readCredentials = (request) => {
+  const [scheme, encoded] = (request.header('Authorization') || '').split(' ');
+  if (scheme !== 'Basic' || !encoded) return null;
+
+  const decoded = Buffer.from(encoded, 'base64').toString();
+  const separator = decoded.indexOf(':');
+  if (separator < 1) return null;
+  return { email: decoded.slice(0, separator), password: decoded.slice(separator + 1) };
+};
 
 class AuthController {
-  static async getConnect (request, response) {
-    const authHeader = request.headers.authorization;
-    if (!authHeader) {
-      response.status(401).json({ error: 'Unauthorized' });
+  static async getConnect(request, response) {
+    const credentials = readCredentials(request);
+    if (!credentials) return response.status(401).json({ error: 'Unauthorized' });
+
+    const user = await dbClient.getUser({ email: credentials.email });
+    if (!user || !(await verifyPassword(credentials.password, user.password))) {
+      return response.status(401).json({ error: 'Unauthorized' });
     }
-    try {
-      const auth = Buffer.from(authHeader.split(' ')[1], 'base64').toString().split(':');
-      const email = auth[0];
-      const pass = sha1(auth[1]);
 
-      const user = await dbClient.getUser({ email });
-      // console.log('USER IN AUTH GETCONNECT()', user);
-
-      if (!user) {
-        response.status(401).json({ error: 'Unauthorized' });
-      }
-
-      if (pass !== user.password) {
-        response.status(401).json({ error: 'Unauthorized' });
-      }
-
-      const token = uuidv4();
-      const key = `auth_${token}`;
-      const duration = (60 * 60 * 24);
-      await redisClient.set(key, user._id.toString(), duration);
-
-      response.status(200).json({ token });
-    } catch (err) {
-      console.log(err);
-      response.status(500).json({ error: 'Server error' });
-    }
+    const token = uuidv4();
+    await redisClient.set(`auth_${token}`, user._id.toString(), TOKEN_DURATION);
+    return response.status(200).json({ token });
   }
 
-  static async getDisconnect (request, response) {
-    try {
-      const userToken = request.header('X-Token');
-      // console.log('USER TOKEN DISCONNECT', userToken);
-      const userKey = await redisClient.get(`auth_${userToken}`);
-      // console.log('USER KEY DISCONNECT', userKey);
-      if (!userKey) {
-        response.status(401).json({ error: 'Unauthorized' });
-      }
-      await redisClient.del(`auth_${userToken}`);
-      response.status(204).send('Disconnected');
-    } catch (err) {
-      console.log(err);
-      response.status(500).json({ error: 'Server error' });
-    }
+  static async getDisconnect(request, response) {
+    const { userId, key } = await getIdAndKey(request);
+    if (!userId) return response.status(401).json({ error: 'Unauthorized' });
+
+    await redisClient.del(key);
+    return response.status(204).end();
   }
 }
 
