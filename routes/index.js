@@ -6,57 +6,27 @@ import FilesController from '../controllers/FilesController';
 
 const router = express.Router();
 
+// Express 4 does not catch errors from async functions, so pass them on.
+const handle = (action) => (request, response, next) => action(request, response).catch(next);
+
 const routeController = (app) => {
   app.use('/', router);
 
-  // App Controller
-  router.get('/status', (req, res) => {
-    AppController.getStatus(req, res);
-  });
+  router.get('/status', handle(AppController.getStatus));
+  router.get('/stats', handle(AppController.getStats));
 
-  router.get('/stats', (req, res) => {
-    AppController.getStats(req, res);
-  });
+  router.post('/users', handle(UsersController.postNew));
+  router.get('/users/me', handle(UsersController.getMe));
 
-  router.post('/users', (req, res) => {
-    UsersController.postNew(req, res);
-  });
+  router.get('/connect', handle(AuthController.getConnect));
+  router.get('/disconnect', handle(AuthController.getDisconnect));
 
-  router.get('/connect', (req, res) => {
-    AuthController.getConnect(req, res);
-  });
-
-  router.get('/disconnect', (req, res) => {
-    AuthController.getDisconnect(req, res);
-  });
-
-  router.get('/users/me', (req, res) => {
-    UsersController.getMe(req, res);
-  });
-
-  router.post('/files', (req, res) => {
-    FilesController.postUpload(req, res);
-  });
-
-  router.get('/files/:id', (req, res) => {
-    FilesController.getShow(req, res);
-  });
-
-  router.get('/files', (req, res) => {
-    FilesController.getIndex(req, res);
-  });
-
-  router.put('/files/:id/publish', (req, res) => {
-    FilesController.putPublish(req, res);
-  });
-
-  router.put('/files/:id/unpublish', (req, res) => {
-    FilesController.putUnpublish(req, res);
-  });
-
-  router.post('/files/:id/data', (req, res) => {
-    FilesController.getFile(req, res);
-  });
+  router.post('/files', handle(FilesController.postUpload));
+  router.get('/files', handle(FilesController.getIndex));
+  router.get('/files/:id', handle(FilesController.getShow));
+  router.put('/files/:id/publish', handle(FilesController.putPublish));
+  router.put('/files/:id/unpublish', handle(FilesController.putUnpublish));
+  router.get('/files/:id/data', handle(FilesController.getFile));
 };
 
 export default routeController;

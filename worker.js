@@ -1,44 +1,39 @@
-import DBClient from './utils/db';
+import { promises as fs } from 'fs';
+import imageThumbnail from 'image-thumbnail';
+import { ObjectId } from 'mongodb';
+import dbClient from './utils/db';
+import { fileQueue, userQueue } from './utils/queues';
 
-const Bull = require('bull');
-const { ObjectId } = require('mongodb');
-const imageThumbnail = require('image-thumbnail');
-const fs = require('fs');
-const fileQueue = new Bull('fileQueue');
-const userQueue = new Bull('userQueue');
+const THUMBNAIL_WIDTHS = [500, 250, 100];
 
-const createImageThumbnail = async (path, options) => {
-  try {
-    const thumbnail = await imageThumbnail(path, options);
-    const pathNail = `${path}_${options.width}`;
-
-    await fs.writeFileSync(pathNail, thumbnail);
-  } catch (error) {
-    console.log(error);
-  }
+const createThumbnail = async (path, width) => {
+  const thumbnail = await imageThumbnail(path, { width });
+  await fs.writeFile(`${path}_${width}`, thumbnail);
 };
 
 fileQueue.process(async (job) => {
-  const { fileId } = job.data;
+  const { fileId, userId } = job.data;
   if (!fileId) throw Error('Missing fileId');
-
-  const { userId } = job.data;
   if (!userId) throw Error('Missing userId');
 
-  const fileDocument = await DBClient.db.collection('files').findOne({ _id: ObjectId(fileId), userId: ObjectId(userId) });
-  if (!fileDocument) throw Error('File not found');
+  const file = await dbClient.files.findOne({ _id: ObjectId(fileId), userId: ObjectId(userId) });
+  if (!file) throw Error('File not found');
 
-  createImageThumbnail(fileDocument.localPath, { width: 500 });
-  createImageThumbnail(fileDocument.localPath, { width: 250 });
-  createImageThumbnail(fileDocument.localPath, { width: 100 });
+  await Promise.all(THUMBNAIL_WIDTHS.map((width) => createThumbnail(file.localPath, width)));
 });
 
 userQueue.process(async (job) => {
   const { userId } = job.data;
   if (!userId) throw Error('Missing userId');
 
-  const userDocument = await DBClient.db.collection('users').findOne({ _id: ObjectId(userId) });
-  if (!userDocument) throw Error('User not found');
+  const user = await dbClient.users.findOne({ _id: ObjectId(userId) });
+  if (!user) throw Error('User not found');
 
-  console.log(`Welcome ${userDocument.email}`);
+  console.log(`Welcome ${user.email}`);
+});
+
+[fileQueue, userQueue].forEach((queue) => {
+  queue.on('failed', (job, error) => {
+    console.log(`${queue.name} job ${job.id} failed: ${error.message}`);
+  });
 });

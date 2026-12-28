@@ -9,10 +9,11 @@ class DBClient {
   constructor() {
     this.db = null;
     MongoClient.connect(url, { useUnifiedTopology: true }, (error, client) => {
-      if (error) console.log(error);
+      if (error) {
+        console.log(`MongoDB client not connected to the server: ${error.message}`);
+        return;
+      }
       this.db = client.db(database);
-      this.db.createCollection('users');
-      this.db.createCollection('files');
     });
   }
 
@@ -20,19 +21,24 @@ class DBClient {
     return !!this.db;
   }
 
+  get users() {
+    return this.db.collection('users');
+  }
+
+  get files() {
+    return this.db.collection('files');
+  }
+
   async nbUsers() {
-    return this.db.collection('users').countDocuments();
+    return this.users.countDocuments();
   }
 
   async getUser(query) {
-    console.log('QUERY IN DB.JS', query);
-    const user = await this.db.collection('users').findOne(query);
-    console.log('GET USER IN DB.JS', user);
-    return user;
+    return this.users.findOne(query);
   }
 
   async nbFiles() {
-    return this.db.collection('files').countDocuments();
+    return this.files.countDocuments();
   }
 }
 
